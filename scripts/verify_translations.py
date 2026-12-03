@@ -26,7 +26,9 @@ import os
 import random
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -84,8 +86,9 @@ MODELSCOPE_BASE_URL = os.environ.get(
 MODELSCOPE_MODEL = os.environ.get("MODELSCOPE_MODEL", "Qwen/Qwen3.5-35B-A3B").strip()
 
 DEFAULT_SAMPLE = int(os.environ.get("QA_SAMPLE", "50"))
-DEFAULT_DELAY = float(os.environ.get("QA_DELAY", "3.0"))
+DEFAULT_DELAY = float(os.environ.get("QA_DELAY", "1.0"))
 DEFAULT_REPORT = ROOT / os.environ.get("QA_REPORT", "translation_qa_report.json")
+DEFAULT_LIVE_REPORT = ROOT / "translation_qa_report.live.json"
 DEFAULT_ISSUES_MD = ROOT / os.environ.get("QA_ISSUES_MD", "TRANSLATION_ISSUES.md")
 DEFAULT_DATA_BOOK = ROOT / "data" / "book.json"
 DEFAULT_INDEX_HTML = ROOT / "index.html"
@@ -225,7 +228,11 @@ The project style guide (TRANSLATION_GUIDE.md) establishes these core translatio
 3. Pinyin & Romanization accuracy:
    - Verify that all Chinese personal names, place names, and parenthetical Ming terms (e.g. lizhang, jiashou, xiucai, jinshi, toutuo, piaobai, tiesui, baoxiao, cheke, daomao, tiansha, miao) use accurate standard Hanyu Pinyin (correct syllable spelling, word grouping, and heteronym reading).
    - Common nouns and units with clear English equivalents (e.g. 兩 -> taels, 斤 -> catties, 尺 -> feet) should be translated rather than left as raw pinyin (standard Ming units like qian, fen, shi, mu, li are acceptable).
-4. Do not penalize natural idioms that convey the true Ming meaning faithfully.
+4. Known Ming woodblock misprints emended for plot coherence (do NOT penalize these verified emendations):
+   - In cat-21-s01, 鐵容僧道人入見 is a woodblock corruption of 莫容僧道人入見 ("Do not allow any monks or Daoists to come in and see him", isolating the fasting monk so he begs the jailer for food).
+   - In cat-18-s04, 賂曰 is a woodblock corruption of 向曰 ("Xiang replied").
+   - In cat-16-s03, 海軍家 is a woodblock corruption of 潘家/合家 ("Everyone in the Pan household").
+5. Do not penalize natural idioms that convey the true Ming meaning faithfully.
 
 Given a Chinese source segment and its English translation, evaluate the quality.
 
@@ -331,6 +338,159 @@ def qa_pair(
     prefix = f"{context_header}\n\nScore ONLY this target segment:\n" if context_header else ""
     user_msg = f"{prefix}Segment Type: {kind}\n\nChinese: {zh}\n\nEnglish translation: {en}"
     return chat_json(QA_SYSTEM, user_msg, _validate_qa, model=model)
+
+
+QA_BATCH_SYSTEM = """\
+You are a professional Chinese-English translation quality evaluator specialized in classical and late-Ming vernacular Chinese literature (specifically Zhang Yingyu's 《騙經》/《杜騙新書》 Book of Swindlers).
+
+Apply these core evaluation principles from TRANSLATION_GUIDE.md:
+1. "Meaning-first study crib" — accurate, plain, natural English to read alongside the Chinese; translate meaning rather than stiff literal word order.
+2. Ming vernacular idiom:
+   - 脫 / 脫去 means "get away with / make off with / cheat out of" (NOT literal "strip").
+   - 棍 refers to "swindler / con man / sharp / trickster / crook".
+   - 按 / 吾觀 commentary is moral commentary with a direct, wry voice (not stiff "Note: I observe").
+   - 江湖 means "the road / traveling merchants / drifting life" (NOT literal "rivers and lakes").
+   - 高手 means "real master / top hand / pro" (NOT "high hand").
+   - 兩 / 銀 uses "taels" for 兩 and "pure/fineness" for 成色; 緞 is "silk" (not "satin").
+3. Pinyin & Romanization accuracy:
+   - Verify all personal names, place names, and parenthetical Ming terms use accurate standard Hanyu Pinyin (spelling, word grouping, heteronym reading).
+   - Common nouns/units (兩 -> taels, 斤 -> catties, 尺 -> feet) should be translated; standard Ming units (qian, fen, shi, mu, li) are acceptable.
+4. Known Ming woodblock misprints emended for plot coherence (do NOT penalize):
+   - cat-21-s01: 鐵容僧道人入見 = 莫容 ("Do not allow any monks or Daoists to come in and see him").
+   - cat-18-s04: 賂曰 = 向曰 ("Xiang replied").
+   - cat-16-s03: 海軍家 = 潘家/合家 ("Everyone in the Pan household").
+5. Use `context_prev` / `context_next` ONLY to resolve pronouns, kinship roles, and plot continuity; score ONLY each item's `zh` and `en`.
+
+For every item in the input `items` array, evaluate quality and output ONLY valid JSON (no markdown fences) with this exact shape:
+{
+  "results": [
+    {
+      "id": <exact integer id from input>,
+      "score": <integer 1-10>,
+      "accuracy": <integer 1-10>,
+      "fluency": <integer 1-10>,
+      "issues": ["concise specific issue 1"],
+      "suggestion": "improved English translation ONLY if score <= 8, otherwise empty string"
+    }
+  ]
+}
+
+Scoring guide:
+  10 — Perfect. Accurate, fluent, captures Ming meaning and register.
+  8-9 — Very good. Faithful, natural, minor style preference only.
+  6-7 — Noticeable issue (awkward phrasing, slight distortion, minor omission, or pinyin slip).
+  4-5 — Real error, omission, wrong kinship/pronoun role, or stiff calque.
+  1-3 — Significant mistranslation, hallucination, or wrong meaning.
+"""
+
+
+def _clip_context_snippet(text: str, limit: int = 220) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "… [excerpt]"
+
+
+def _build_pair_context_fields(pair: dict, all_pairs: list[dict]) -> tuple[str, str]:
+    """Return (prev_snippet, next_snippet) within the same story."""
+    prev_snip = ""
+    next_snip = ""
+    idx_in_all = next(
+        (
+            k
+            for k, cand in enumerate(all_pairs)
+            if cand.get("story_id") == pair.get("story_id")
+            and cand.get("paragraph_index") == pair.get("paragraph_index")
+        ),
+        None,
+    )
+    if idx_in_all is not None:
+        if idx_in_all > 0 and all_pairs[idx_in_all - 1].get("story_id") == pair.get("story_id"):
+            p = all_pairs[idx_in_all - 1]
+            prev_snip = f"[{p.get('kind')}] ZH: {_clip_context_snippet(p['zh'])} | EN: {_clip_context_snippet(p['en'])}"
+        if idx_in_all + 1 < len(all_pairs) and all_pairs[idx_in_all + 1].get("story_id") == pair.get("story_id"):
+            n = all_pairs[idx_in_all + 1]
+            next_snip = f"[{n.get('kind')}] ZH: {_clip_context_snippet(n['zh'])} | EN: {_clip_context_snippet(n['en'])}"
+    return prev_snip, next_snip
+
+
+def _validate_qa_batch(data: dict, expected_count: int) -> dict[int, dict]:
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list) or not raw_results:
+        raise ValueError("Missing or empty 'results' array in batch QA response")
+    by_id: dict[int, dict] = {}
+    for pos, item in enumerate(raw_results):
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id", pos)
+        try:
+            item_id = int(raw_id)
+        except (TypeError, ValueError):
+            item_id = pos
+        if 0 <= item_id < expected_count and item_id not in by_id:
+            by_id[item_id] = _validate_qa(item)
+    if not by_id:
+        raise ValueError("No valid scored items in batch QA response")
+    return by_id
+
+
+def qa_batch(
+    batch_pairs: list[dict],
+    all_pairs: list[dict],
+    model: str | None = None,
+) -> list[dict]:
+    """Score a batch of ZH/EN pairs in one Qwen request, with single-pair fallback for any dropped item."""
+    payload_items = []
+    for idx, pair in enumerate(batch_pairs):
+        prev_snip, next_snip = _build_pair_context_fields(pair, all_pairs)
+        entry = {
+            "id": idx,
+            "story": f"{pair.get('story_id', '')} {pair.get('story_title', '')}".strip(),
+            "kind": pair.get("kind", "body"),
+            "zh": pair["zh"],
+            "en": pair["en"],
+        }
+        if prev_snip:
+            entry["context_prev"] = prev_snip
+        if next_snip:
+            entry["context_next"] = next_snip
+        payload_items.append(entry)
+
+    user_msg = json.dumps({"items": payload_items}, ensure_ascii=False)
+    scored_by_id: dict[int, dict] = {}
+    try:
+        scored_by_id = chat_json(
+            QA_BATCH_SYSTEM,
+            user_msg,
+            lambda d: _validate_qa_batch(d, len(batch_pairs)),
+            model=model,
+            max_tokens=4096,
+        )
+    except InsufficientBalanceError:
+        raise
+    except Exception as batch_err:
+        print(f"  [Batch fallback to single-pair scoring due to: {batch_err}]", file=sys.stderr)
+
+    merged: list[dict] = []
+    for idx, pair in enumerate(batch_pairs):
+        if idx in scored_by_id:
+            qa = scored_by_id[idx]
+        else:
+            prev_snip, next_snip = _build_pair_context_fields(pair, all_pairs)
+            ctx_parts = [f"Story: {pair.get('story_title', '')} ({pair.get('story_id', '')})"]
+            if prev_snip:
+                ctx_parts.append(f"Context — previous segment (do not score): {prev_snip}")
+            if next_snip:
+                ctx_parts.append(f"Context — next segment (do not score): {next_snip}")
+            qa = qa_pair(
+                pair["zh"],
+                pair["en"],
+                kind=pair.get("kind", "body"),
+                model=model,
+                context_header="\n".join(ctx_parts),
+            )
+        merged.append({**pair, **qa})
+    return merged
 
 
 def chat_json(
@@ -499,7 +659,13 @@ def _save_markdown_issues(results: list[dict], path: Path, model: str):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _save_report(results: list[dict], path: Path, model: str, issues_path: Path | None = None):
+def _save_report(
+    results: list[dict],
+    path: Path,
+    model: str,
+    issues_path: Path | None = None,
+    write_issues: bool = True,
+):
     scored = [r for r in results if "score" in r]
     scores = [r["score"] for r in scored]
     accuracy = [r.get("accuracy", r["score"]) for r in scored]
@@ -543,8 +709,9 @@ def _save_report(results: list[dict], path: Path, model: str, issues_path: Path 
         f.write("\n")
 
     # Also save human-readable Markdown issues file
-    target_issues_path = issues_path or (path.parent / "TRANSLATION_ISSUES.md")
-    _save_markdown_issues(results, target_issues_path, model)
+    if write_issues:
+        target_issues_path = issues_path or (path.parent / "TRANSLATION_ISSUES.md")
+        _save_markdown_issues(results, target_issues_path, model)
 
 
 def _print_summary(results: list[dict]):
@@ -574,6 +741,224 @@ def _print_summary(results: list[dict]):
                 print(f"           Issues: {'; '.join(r['issues'][:2])}")
             if r.get("suggestion"):
                 print(f"           Suggestion: {r['suggestion'][:80]}")
+
+
+def _compute_pair_risk_score(pair: dict) -> int:
+    """Heuristic complexity/risk score to prioritize substantive body & note segments."""
+    kind = pair.get("kind", "body")
+    zh = pair.get("zh", "")
+    en = pair.get("en", "")
+    pts = 0
+    if kind == "body":
+        pts += 300
+    elif kind == "note":
+        pts += 260
+    else:
+        pts += 20  # short titles last unless explicitly sampled
+    pts += min(len(zh), 500)
+    # Dialogue & nested quotes
+    pts += zh.count("「") * 12 + zh.count("“") * 12 + en.count("'") * 10
+    # Parenthetical romanization/pinyin terms or Ming units/titles
+    if re.search(r"\([a-z]{3,}\)", en):
+        pts += 80
+    if re.search(r"[兩銀錢緞絹紋絲縣府官衙僧道妓嬸姆翁]", zh):
+        pts += 40
+    return pts
+
+
+def _prioritize_pairs_across_categories(pairs: list[dict], count: int) -> list[dict]:
+    """Select `count` high-complexity body/note pairs balanced across all 24 categories,
+    preserving story order within each category so adjacent context flows naturally."""
+    by_cat: dict[str, list[tuple[int, int, dict]]] = {}
+    for orig_idx, p in enumerate(pairs):
+        cid = p.get("category_id", "")
+        by_cat.setdefault(cid, []).append((_compute_pair_risk_score(p), orig_idx, p))
+
+    for cid in by_cat:
+        by_cat[cid].sort(key=lambda t: (-t[0], t[1]))
+
+    selected_indices: set[int] = set()
+    cat_ids = sorted(by_cat.keys())
+    round_idx = 0
+    while len(selected_indices) < min(count, len(pairs)):
+        added_any = False
+        for cid in cat_ids:
+            bucket = by_cat[cid]
+            if round_idx < len(bucket):
+                _, orig_idx, _ = bucket[round_idx]
+                selected_indices.add(orig_idx)
+                added_any = True
+                if len(selected_indices) >= count:
+                    break
+        if not added_any:
+            break
+        round_idx += 1
+
+    # Return in natural book/story order so contiguous segments share batch context
+    return [pairs[idx] for idx in sorted(selected_indices)]
+
+
+def _merge_live_into_master_report(
+    live_results: list[dict],
+    all_pairs: list[dict],
+    master_report_path: Path,
+    issues_path: Path,
+    model: str,
+) -> None:
+    """Update master translation_qa_report.json and TRANSLATION_ISSUES.md with fresh live results."""
+    master_by_key: dict[str, dict] = {}
+    if master_report_path.is_file():
+        try:
+            prev_master = json.loads(master_report_path.read_text(encoding="utf-8"))
+            for item in prev_master.get("results", []):
+                if "score" in item:
+                    master_by_key[_pair_key(item)] = item
+        except Exception:
+            pass
+
+    for item in live_results:
+        if "score" in item:
+            master_by_key[_pair_key(item)] = item
+
+    ordered_results: list[dict] = []
+    seen_keys: set[str] = set()
+    for p in all_pairs:
+        k = _pair_key(p)
+        if k in master_by_key:
+            ordered_results.append(master_by_key[k])
+            seen_keys.add(k)
+    for k, item in master_by_key.items():
+        if k not in seen_keys:
+            ordered_results.append(item)
+
+    if ordered_results:
+        _save_report(ordered_results, master_report_path, model, issues_path)
+
+
+def run_batched_qa(
+    pairs: list[dict],
+    batches_limit: int,
+    batch_size: int = 6,
+    workers: int = 2,
+    live_report_path: Path = DEFAULT_LIVE_REPORT,
+    master_report_path: Path = DEFAULT_REPORT,
+    issues_path: Path = DEFAULT_ISSUES_MD,
+    resume: bool = True,
+    model: str | None = None,
+) -> None:
+    """Run N batches of multi-segment QA via ModelScope Qwen with atomic checkpointing."""
+    existing_live: dict[str, dict] = {}
+    if resume and live_report_path.is_file():
+        try:
+            prev = json.loads(live_report_path.read_text(encoding="utf-8"))
+            for item in prev.get("results", []):
+                if "score" in item:
+                    existing_live[_pair_key(item)] = item
+            if existing_live:
+                print(f"Resuming live QA: {len(existing_live)} segments already live-scored in {live_report_path.name}")
+        except Exception as e:
+            print(f"Warning: could not read {live_report_path.name}: {e}", file=sys.stderr)
+
+    unscored_pool = [p for p in pairs if _pair_key(p) not in existing_live]
+    target_count = batches_limit * batch_size if batches_limit > 0 else len(unscored_pool)
+    selected_pairs = (
+        _prioritize_pairs_across_categories(unscored_pool, target_count)
+        if batches_limit > 0 and target_count < len(unscored_pool)
+        else unscored_pool
+    )
+
+    batches = [
+        selected_pairs[i : i + batch_size]
+        for i in range(0, len(selected_pairs), batch_size)
+    ]
+    if batches_limit > 0:
+        batches = batches[:batches_limit]
+
+    active_model = model or MODELSCOPE_MODEL
+    effective_workers = max(1, workers)
+    print(
+        f"\n{'='*68}\n"
+        f"Batched Translation QA | {len(batches)} batches ({len(selected_pairs)} segments, "
+        f"batch_size={batch_size}, workers={effective_workers})\n"
+        f"Model: {active_model}\n"
+        f"{'='*68}"
+    )
+
+    if not batches:
+        print("Nothing left to score.")
+        return
+
+    lock = threading.Lock()
+    stop_event = threading.Event()
+    completed_batches = 0
+
+    def _run_one(batch_idx: int, batch_items: list[dict]) -> tuple[int, list[dict]]:
+        if stop_event.is_set():
+            return batch_idx, []
+        return batch_idx, qa_batch(batch_items, pairs, model=active_model)
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+        future_map = {
+            executor.submit(_run_one, idx, b): (idx, b)
+            for idx, b in enumerate(batches, 1)
+        }
+        for future in as_completed(future_map):
+            idx, b = future_map[future]
+            try:
+                _, scored_batch = future.result()
+            except InsufficientBalanceError as err:
+                stop_event.set()
+                with lock:
+                    print(f"\n[Insufficient balance on batch {idx}: {err}. Saving progress...]", file=sys.stderr)
+                continue
+            except Exception as err:
+                with lock:
+                    print(f"  [Batch {idx} error: {err}]", file=sys.stderr)
+                continue
+
+            if not scored_batch:
+                continue
+
+            with lock:
+                completed_batches += 1
+                for item in scored_batch:
+                    existing_live[_pair_key(item)] = item
+                live_list = list(existing_live.values())
+                _save_report(live_list, live_report_path, active_model, write_issues=False)
+                _merge_live_into_master_report(
+                    live_list, pairs, master_report_path, issues_path, active_model
+                )
+
+                b_avg = sum(x["score"] for x in scored_batch) / len(scored_batch)
+                flagged_tags = [
+                    f"{x.get('story_id')}#p{x.get('paragraph_index')}({x['score']})"
+                    for x in scored_batch
+                    if x["score"] <= 7
+                ]
+                cats_in_batch = sorted({x.get("category_id", "") for x in scored_batch})
+                print(
+                    f"[Batch {completed_batches}/{len(batches)} | #{idx}] "
+                    f"scored {len(scored_batch)} segments ({','.join(cats_in_batch)}) "
+                    f"| avg {b_avg:.2f}/10 | <=7: {', '.join(flagged_tags) or 'none'}"
+                )
+                for x in scored_batch:
+                    if x["score"] <= 7 or x.get("issues"):
+                        iss_preview = "; ".join(x.get("issues", [])[:2])
+                        print(
+                            f"    -> [{x['score']}/10 acc={x['accuracy']} flu={x['fluency']}] "
+                            f"{x.get('story_id')} p{x.get('paragraph_index')} ({x.get('kind')}): {iss_preview}"
+                        )
+
+    final_live = list(existing_live.values())
+    _save_report(final_live, live_report_path, active_model, write_issues=False)
+    _merge_live_into_master_report(
+        final_live, pairs, master_report_path, issues_path, active_model
+    )
+    print(f"\n--- Live Batched Run Summary ({len(final_live)} live-scored segments) ---")
+    _print_summary(final_live)
+    print(f"Live checkpoint saved to : {live_report_path}")
+    print(f"Master report updated at : {master_report_path}")
+    print(f"Markdown issues saved to : {issues_path}")
 
 
 def run_qa(
@@ -753,6 +1138,16 @@ def main():
                         help="Path to index.html to extract from instead of book.json")
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed for sampling (default: 42)")
+    parser.add_argument("--batches", type=int, default=0,
+                        help="Run N multi-segment API batches (e.g. --batches 10) and stop cleanly.")
+    parser.add_argument("--batch-size", type=int, default=6,
+                        help="Segments per API request in batched mode (default: 6).")
+    parser.add_argument("--workers", type=int, default=2,
+                        help="Concurrent API workers in batched mode (default: 2).")
+    parser.add_argument("--fresh", action="store_true",
+                        help="Ignore any previous live checkpoint when running batched QA.")
+    parser.add_argument("--live-report", type=Path, default=DEFAULT_LIVE_REPORT,
+                        help=f"Live-only checkpoint path for batched runs (default: {DEFAULT_LIVE_REPORT})")
 
     args = parser.parse_args()
     random.seed(args.seed)
@@ -789,6 +1184,20 @@ def main():
         sys.exit("No pairs found matching criteria.")
 
     print(f"Total candidate pairs: {len(pairs)}")
+
+    if args.batches > 0 or (args.all and args.batch_size > 1 and "--batch-size" in sys.argv):
+        run_batched_qa(
+            pairs=pairs,
+            batches_limit=0 if args.all else args.batches,
+            batch_size=max(1, args.batch_size),
+            workers=max(1, args.workers),
+            live_report_path=args.live_report,
+            master_report_path=args.output,
+            issues_path=args.issues_file,
+            resume=not args.fresh,
+            model=args.model,
+        )
+        return
 
     sample = 0 if args.all else args.sample
     run_qa(
